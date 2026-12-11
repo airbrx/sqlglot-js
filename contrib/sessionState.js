@@ -1041,7 +1041,15 @@ function classifyStatement(root, family, dialectName, sql, d, span = null) {
   // R125: `END` inside a batch parses as EndStatement (alone it is Commit).
   if (root instanceof exp.EndStatement) return classifyCommit(root, dialectName, statementText);
 
-  if (root instanceof exp.Command) return classifyCommand(root, family, dialectName, statementText, d);
+  if (root instanceof exp.Command) {
+    // A comma inside a path can make upstream fall back to Command rather
+    // than Set or a parse error. Recover the same raw assignment in that case.
+    if (family === "databricks" && String(root.args.this).toUpperCase() === "SET") {
+      const change = readSparkSetOrReset(sql, span);
+      if (change?.kind === "set") return sparkChangeEffect(change, dialectName, statementText);
+    }
+    return classifyCommand(root, family, dialectName, statementText, d);
+  }
 
   const txn = transactionMisparseKey(root, statementText);
   if (txn) return transactionEffect(dialectName, statementText, txn.key, txn.chain);

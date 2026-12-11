@@ -667,6 +667,13 @@ function extractSessionStateChange(root, statementType, context = null) {
   }
 
   if (statementType === "SET" && root instanceof exp.Command) {
+    if (context && isSparkFamily(context.dialect)) {
+      const change = sparkSessionChange(context.sql, context.dialect, "set");
+      if (change) {
+        context.rawText = true;
+        return change;
+      }
+    }
     return extractSetFromCommandText(root);
   }
 

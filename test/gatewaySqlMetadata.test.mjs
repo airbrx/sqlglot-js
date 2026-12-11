@@ -1191,3 +1191,14 @@ test("AIR-2586: gateway path — SET then keyed RESET clears the tracked value; 
   assert.deepEqual(state.variables, {});
   assert.deepEqual(render(state), []);
 });
+
+test("Spark raw assignment survives Command fallback; quoted heads stay conservative", () => {
+  const options = { dialect: "databricks" };
+  const sql = "SET k=a/b,c/d";
+  const result = extractSqlMetadata(sql, options);
+  assert.deepEqual(result.sessionStateChange, { kind: "set", key: "k", value: "a/b,c/d" });
+  assert.equal(result.standardizedSql, sql);
+  for (const other of ["'RESET' a.b", "`RESET` a.b", "'SET' a.b = /tmp/x"]) {
+    assert.equal(extractSqlMetadata(other, options).sessionStateChange, null, other);
+  }
+});

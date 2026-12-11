@@ -142,12 +142,12 @@ export function readSparkSetOrReset(sql, span) {
   if (!span || span.tokens.length === 0) return null;
   const tokens = span.tokens;
   const head = String(tokens[0].text).toUpperCase();
-  if (head === "RESET") {
+  if (head === "RESET" && tokens[0].token_type === TokenType.VAR) {
     if (tokens.length === 1) return { kind: "reset", key: null };
     const key = confKeyFromTokens(sql, tokens.slice(1));
     return key ? { kind: "reset", key } : null;
   }
-  if (head === "SET") {
+  if (head === "SET" && tokens[0].token_type === TokenType.SET) {
     const eq = tokens.findIndex((t) => t.token_type === TokenType.EQ);
     if (eq < 2 || eq === tokens.length - 1) return null;
     const key = confKeyFromTokens(sql, tokens.slice(1, eq));

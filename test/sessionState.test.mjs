@@ -1382,3 +1382,15 @@ test("AIR-2586: a raw-text SET renders back verbatim — never '' and never quot
     assert.deepEqual(render(applyEach("databricks", sql)), [rendered], sql);
   }
 });
+
+test("Spark Command fallback preserves a comma-separated path value for replay", () => {
+  const sql = "SET k=a/b,c/d";
+  assert.equal(one(sql, "databricks").value, "a/b,c/d");
+  assert.deepEqual(render(applyEach("databricks", sql)), ["SET k = a/b,c/d"]);
+});
+
+test("quoted SET/RESET lookalikes cannot change Spark session state", () => {
+  for (const sql of ["'RESET' a.b", "`RESET` a.b", "'SET' a.b = /tmp/x"]) {
+    assert.equal(one(sql, "databricks").kind, "unknown", sql);
+  }
+});
