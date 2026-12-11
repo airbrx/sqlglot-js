@@ -19,8 +19,11 @@ export interface MutationRecord {
 }
 
 export interface SessionStateChange {
-  kind: "read" | "set" | "alter_session" | "use_catalog" | "use_schema" | "use_namespace";
-  key?: string;
+  /** `"reset"` (AIR-2586): Spark-family `RESET <key>` (`key` = that conf, exact
+   * case) or bare `RESET` (`key: null` = every session conf). */
+  kind: "read" | "set" | "alter_session" | "use_catalog" | "use_schema" | "use_namespace" | "reset";
+  /** `null` only on a bare `RESET` (every conf). */
+  key?: Nullable<string>;
   value?: Nullable<string>;
   catalog?: Nullable<string>;
   schema?: Nullable<string>;

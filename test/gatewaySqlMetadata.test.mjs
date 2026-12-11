@@ -11,6 +11,7 @@ import test from "node:test";
 import { Dialect } from "../index.js";
 import assert from "node:assert/strict";
 import { extractSqlMetadata } from "../contrib/gatewaySqlMetadata.js";
+import { apply as applyEffect, createState, render } from "../contrib/sessionState.js";
 
 // ---------------------------------------------------------------------------
 // Parameters — translated from sql-parser-parameters.test.js
@@ -1051,4 +1052,142 @@ test('AIR-2240: BEGIN/COMMIT/ROLLBACK also standardize cleanly on Snowflake and 
       assert.equal(r.cacheable, false, `${dialect} ${sql} cacheable`);
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// AIR-2586: Spark-family SET values are raw text; keyed and bare RESET are
+// session-state changes. Upstream parses `= America/Los_Angeles` as a Div
+// (valueText null), `= /tmp/x` and `RESET a.b` as parse errors — faithful, and
+// left as is in src/. See contrib/sparkSessionText.js.
+// ---------------------------------------------------------------------------
+
+const AIR2586_SET_ROWS = [
+  // [sql, key, value]
+  ["SET spark.sql.session.timeZone = America/Los_Angeles", "spark.sql.session.timeZone", "America/Los_Angeles"],
+  ["SET spark.sql.session.timeZone = America / Los_Angeles", "spark.sql.session.timeZone", "America / Los_Angeles"],
+  ["SET spark.sql.session.timeZone = +08:00", "spark.sql.session.timeZone", "+08:00"],
+  ["SET a.b = Etc/GMT+8", "a.b", "Etc/GMT+8"],
+  ["SET a.b = x-y", "a.b", "x-y"],
+  ["SET a.b = x y", "a.b", "x y"],
+  ["SET a.b = -5", "a.b", "-5"],
+  ["SET a.b = /tmp/x", "a.b", "/tmp/x"],
+  ["SET a.b = /tmp/x;", "a.b", "/tmp/x"],
+  ["SET `a.b` = /tmp/x", "a.b", "/tmp/x"],
+];
+
+for (const [sql, key, value] of AIR2586_SET_ROWS) {
+  test(`AIR-2586: Databricks ${sql} reaches sessionStateChange with its real value, not null`, () => {
+    const r = extractSqlMetadata(sql, { dialect: "databricks" });
+    assert.equal(r.statementType, "SET");
+    assert.equal(r.isSessionStateChange, true);
+    assert.deepEqual(r.sessionStateChange, { kind: "set", key, value });
+    assert.equal(r.isReadOnly, false);
+    assert.equal(r.cacheable, false);
+    assert.equal(r.isDataChange, false);
+    assert.equal(r.isDDL, false);
+    assert.equal(r.standardizedSql, sql, "raw-text SET keeps the client's own text, never the regenerated `America / Los_Angeles`");
+  });
+}
+
+test("AIR-2586: a one-token Boolean SET value is returned as text instead of null", () => {
+  const r = extractSqlMetadata("SET a.b = true", { dialect: "databricks" });
+  assert.deepEqual(r.sessionStateChange, { kind: "set", key: "a.b", value: "true" });
+  assert.equal(r.standardizedSql, "SET a.b = TRUE", "one-token value: standardization unchanged");
+});
+
+test("AIR-2586: quoted and one-token Databricks SET values are byte-identical to before", () => {
+  for (const [sql, value, standardizedSql] of [
+    ["SET spark.sql.session.timeZone = 'America/Los_Angeles'", "America/Los_Angeles", "SET spark.sql.session.timeZone = 'America/Los_Angeles'"],
+    ["SET spark.sql.session.timeZone = UTC", "UTC", "SET spark.sql.session.timeZone = UTC"],
+    ["SET spark.sql.session.timeZone = 'UTC'", "UTC", "SET spark.sql.session.timeZone = 'UTC'"],
+    ["SET a.b = 1", "1", "SET a.b = 1"],
+    ["SET a.b = 'o''brien'", "o'brien", "SET a.b = 'o''brien'"],
+  ]) {
+    const r = extractSqlMetadata(sql, { dialect: "databricks" });
+    assert.equal(r.sessionStateChange.value, value, sql);
+    assert.equal(r.standardizedSql, standardizedSql, sql);
+  }
+});
+
+test("AIR-2586: Databricks keyed RESET is a session-state change of exactly that key", () => {
+  for (const [sql, key] of [
+    ["RESET spark.sql.session.timeZone", "spark.sql.session.timeZone"],
+    ["RESET spark.sql.session.timeZone;", "spark.sql.session.timeZone"],
+    ["RESET foo", "foo"],
+    ["RESET `a.b`", "a.b"],
+  ]) {
+    const r = extractSqlMetadata(sql, { dialect: "databricks" });
+    assert.equal(r.statementType, "RESET", sql);
+    assert.equal(r.statementCount, 1);
+    assert.equal(r.isSessionStateChange, true);
+    assert.deepEqual(r.sessionStateChange, { kind: "reset", key }, sql);
+    assert.equal(r.isReadOnly, false);
+    assert.equal(r.cacheable, false);
+    assert.equal(r.isDataChange, false);
+    assert.equal(r.isDDL, false);
+    assert.equal(r.extractionError, null);
+  }
+});
+
+test("AIR-2586: bare Databricks RESET is reset with key null (every conf), never a conf named all", () => {
+  for (const sql of ["RESET", "RESET;"]) {
+    const r = extractSqlMetadata(sql, { dialect: "databricks" });
+    assert.equal(r.statementType, "RESET");
+    assert.deepEqual(r.sessionStateChange, { kind: "reset", key: null });
+  }
+  // A keyed `RESET all` would collide with that meaning; it keeps its
+  // pre-AIR-2586 result (an Alias misparse, not a session-state change).
+  const all = extractSqlMetadata("RESET all", { dialect: "databricks" });
+  assert.equal(all.isSessionStateChange, false);
+  assert.equal(all.cacheable, false);
+});
+
+test("AIR-2586: a multi-statement batch holding an upstream parse error stays on the safe default", () => {
+  const r = extractSqlMetadata("SET a.b = /tmp/x; SELECT 1", { dialect: "databricks" });
+  assert.equal(r.statementType, "UNKNOWN");
+  assert.equal(r.isSessionStateChange, false);
+  assert.equal(r.isDDL, true);
+  assert.equal(r.cacheable, false);
+});
+
+test("AIR-2586: the Spark raw-text rule is Databricks-family only", () => {
+  const r = extractSqlMetadata("SET search_path = a/b", { dialect: "postgres" });
+  assert.equal(r.sessionStateChange.value, null, "unchanged outside the Spark family");
+  assert.equal(extractSqlMetadata("RESET a.b", { dialect: "snowflake" }).sessionStateChange, null);
+});
+
+// A copy of airbrx-gateway's adapters/databricks/Session.js
+// translateChangeToEffect `set` case (stage, fetched 2026-12-11) — it passes
+// valueRaw: null, so render() falls back to the gateway's quoteSetValue rule.
+// The `reset` case is the follow-up mapping this change needs gateway-side
+// (key null -> Effect key "all"); today an unknown kind is a no-op there.
+function gatewayTranslateChangeToEffect(change) {
+  const base = { dialect: "databricks", statementText: "", scope: "session", parts: null, affectsResolution: false, affectsResults: true, unknownReason: null };
+  if (change.kind === "set") return change.key ? { ...base, kind: "set", key: change.key, valueRaw: null, value: change.value, replayable: true } : null;
+  if (change.kind === "reset") return { ...base, kind: "reset", key: change.key ?? "all", valueRaw: null, value: null, replayable: false };
+  return null;
+}
+
+function gatewayApply(state, sql) {
+  const effect = gatewayTranslateChangeToEffect(extractSqlMetadata(sql, { dialect: "databricks" }).sessionStateChange);
+  return effect ? applyEffect(state, effect) : state;
+}
+
+test("AIR-2586: gateway path — unquoted America/Los_Angeles is tracked and replays as itself, not ''", () => {
+  let state = createState("databricks");
+  state = gatewayApply(state, "SET spark.sql.session.timeZone = America/Los_Angeles");
+  assert.equal(state.variables["spark.sql.session.timeZone"], "America/Los_Angeles");
+  assert.deepEqual(render(state), ["SET spark.sql.session.timeZone = America/Los_Angeles"]);
+});
+
+test("AIR-2586: gateway path — SET then keyed RESET clears the tracked value; bare RESET clears all", () => {
+  let state = createState("databricks");
+  state = gatewayApply(state, "SET spark.sql.session.timeZone = America/Los_Angeles");
+  state = gatewayApply(state, "SET a.b = 1");
+  state = gatewayApply(state, "RESET spark.sql.session.timeZone");
+  assert.deepEqual(state.variables, { "a.b": "1" });
+  assert.deepEqual(render(state), ["SET a.b = 1"]);
+  state = gatewayApply(state, "RESET");
+  assert.deepEqual(state.variables, {});
+  assert.deepEqual(render(state), []);
 });

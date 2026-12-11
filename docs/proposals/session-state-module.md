@@ -451,6 +451,21 @@ fallback — not modeled as a real statement class, same class of gap as
 "timezone"`; bare `RESET` (misparses to a `Column` node under this dialect,
 documented below) → `kind: "reset", key: "all"`.
 
+**Spark raw-text SET values and keyed RESET (AIR-2586)**: Spark stores a SET
+value as the raw text after `=`, trimmed, so on this family a value spanning
+more than one token (`America/Los_Angeles`, `+08:00`, `Etc/GMT+8`, `x y`, `-5`;
+the `'o''brien'` string artifact aside) has `value` = `valueRaw` = that text.
+One-token values keep their decoded `value`. A lone `SET k = /tmp/x` (a parse
+error upstream) is read the same way. `RESET <key>` (a parse error, or an
+`Alias(Column(RESET), key)` misparse; backquotes stripped, exact case) →
+`kind: "reset", key` with `replayable: false`, like bare RESET. A keyed
+`RESET all` is `unknown` (`ambiguous-reset-all`): it cannot be told apart from
+bare RESET's `key: "all"`. In `apply()`, a Databricks-family `reset` of key
+`"all"` clears `variables`/`variablesRaw` entirely (catalog/schema untouched:
+Spark's RESET resets confs, not the namespace); other families keep the plain
+delete. Batches holding a parse error stay one `unknown` Effect. The shared
+token-level reader is `contrib/sparkSessionText.js`.
+
 ### `snowflake`
 
 R128 adds a parameter table. Canonical keys are UPPERCASE (parameter names are

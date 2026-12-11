@@ -106,6 +106,33 @@ reasoning.
   We extract from the `Command` node's own captured raw remainder text —
   narrowly scoped to that node, never the full SQL string — the same
   technique used for OPTIMIZE/VACUUM below.
+- **Spark-family SET values are raw text, and RESET is tracked (AIR-2586).**
+  Spark's own SET grammar is not an expression grammar:
+  `SparkSqlParser.visitSetConfiguration` stores the raw text after the first
+  `=`, trimmed, and `visitResetConfiguration` reads one conf key matching
+  `[a-zA-Z_\d\\.:]+` (or none: every conf). Upstream sqlglot (pinned CPython,
+  verified) parses the value as an expression instead, so
+  `= America/Los_Angeles` is `Div(Column, Column)` (whose value used to come
+  back `null`), `= +08:00`/`-5`/`x-y`/`x y` are arithmetic or an alias,
+  `= /tmp/x` is a parse error, bare `RESET` is a `Column`, `RESET foo` /
+  ``RESET `a.b` `` are `Alias(Column(RESET), …)`, and `RESET a.b` is a parse
+  error. All upstream-faithful, so `src/` is unchanged; on the hive/spark2/
+  spark/databricks family this module reads them at token level, by Spark's
+  rules (`contrib/sparkSessionText.js`, shared with `sessionState.js`):
+  - A `SET` value spanning more than one token (the `'o''brien'` artifact
+    below aside) is the raw text after `=`, and `standardizedSql` is the
+    client's own SQL (the regenerated `America / Los_Angeles` is a different
+    value to Spark). A one-token value keeps its decoded value, unchanged
+    (`'UTC'` → `UTC`); one `valueText` could not decode (`true`, `NULL`) is
+    returned as its text instead of `null`.
+  - A lone `SET <key> = <value>` that is a parse error is read the same way
+    (`statementType: "SET"`). An empty value stays on the safe default.
+  - `RESET <key>` (exact case; a backquoted key loses its backquotes) is
+    `statementType: "RESET"`, `sessionStateChange: {kind: "reset", key}`; bare
+    `RESET` is `{kind: "reset", key: null}` (`null` = every conf, so a conf
+    literally named `all` cannot collide with it; a keyed `RESET all` keeps
+    its old non-session-state result). Not read-only, not cacheable, not DDL.
+  - A multi-statement batch holding a parse error keeps the safe default.
 - **OPTIMIZE / VACUUM (Databricks Delta-specific) are a permanent `Command`
   fallback** — this port (matching upstream) does not model them as a
   structured statement class. Table name is pulled with a small regex

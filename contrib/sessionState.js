@@ -18,6 +18,7 @@
 
 import { Dialect, exp } from "../index.js";
 import { TokenType } from "../src/tokens.js";
+import { isCompoundValue, isResetMisparse, readSparkSetOrReset, setItemValue, singleStatementSpan } from "./sparkSessionText.js";
 
 // ---------------------------------------------------------------------------
 // Dialect family resolution
@@ -457,9 +458,40 @@ function classifySetItem(item, family, dialectName, statementText, sql = null, s
 
   const rawKey = qualifiedKey(eq.args.this);
   if (!rawKey) return null;
-  const value = valueText(eq.args.expression);
+  let value = valueText(eq.args.expression);
   const valueRaw = (sql !== null ? rawSetValue(sql, span, eq.args.expression, itemIndex) : null) ?? value;
+  // AIR-2586: Spark stores a SET value as the raw text after `=`, trimmed; the
+  // parser reads it as an expression (`America/Los_Angeles` is a Div whose
+  // valueText is just "America", `+08:00` decodes to "08"). On the Databricks
+  // family a value spanning more than one token (the `'o''brien'` string
+  // artifact aside) takes its raw text; a one-token value keeps its decoded
+  // value, unchanged. See contrib/sparkSessionText.js.
+  if (family === "databricks" && sql !== null) {
+    const info = setItemValue(sql, span, itemIndex);
+    if (isCompoundValue(info)) value = info.text;
+  }
   return resolveKeyEffect(family, dialectName, statementText, rawKey, valueRaw, scope, "set", value);
+}
+
+// AIR-2586: a Spark-family SET/RESET read by Spark's own rules (see
+// contrib/sparkSessionText.js) — reached for the upstream-faithful parse
+// errors (`SET k = /tmp/x`, `RESET a.b`) and RESET misparse shapes. `RESET`
+// with no key is `key: "all"` (the existing bare-RESET Effect); a keyed
+// `RESET all` would be indistinguishable from it, so it is `unknown`.
+function sparkChangeEffect(change, dialectName, statementText) {
+  if (change.kind === "set") {
+    return makeEffect(dialectName, statementText, {
+      kind: "set", key: change.key, valueRaw: change.value, value: change.value,
+      affectsResolution: false, affectsResults: true, replayable: true,
+    });
+  }
+  if (change.key !== null && change.key.toLowerCase() === "all") {
+    return unknownEffect(dialectName, statementText, "ambiguous-reset-all");
+  }
+  return makeEffect(dialectName, statementText, {
+    kind: "reset", key: change.key ?? "all",
+    affectsResolution: false, affectsResults: true, replayable: false,
+  });
 }
 
 function resolveKeyEffect(family, dialectName, statementText, rawKey, valueRaw, scope, defaultKind, value = valueRaw) {
@@ -1025,14 +1057,14 @@ function classifyStatement(root, family, dialectName, sql, d, span = null) {
     if (target) return noneEffect(dialectName, statementText);
   }
 
-  if (family === "databricks" && root instanceof exp.Column && !root.args.table && !root.args.db && !root.args.catalog) {
-    const name = identText(root.args.this);
-    if (typeof name === "string" && name.toUpperCase() === "RESET" && statementText.trim().toUpperCase() === "RESET") {
-      return makeEffect(dialectName, statementText, {
-        kind: "reset", key: "all",
-        affectsResolution: false, affectsResults: true, replayable: false,
-      });
-    }
+  // AIR-2586: bare `RESET` is a bare Column and `RESET foo` / ``RESET `a.b` ``
+  // are Alias(Column(RESET), foo) — upstream-faithful misparses, recognized by
+  // that exact shape, then read at token level from the statement's own span.
+  if (family === "databricks" && isResetMisparse(root, exp)) {
+    const change = span
+      ? readSparkSetOrReset(sql, span)
+      : (root instanceof exp.Column && statementText.trim().toUpperCase() === "RESET" ? { kind: "reset", key: null } : null);
+    if (change?.kind === "reset") return sparkChangeEffect(change, dialectName, statementText);
   }
 
   return noneEffect(dialectName, statementText);
@@ -1058,6 +1090,13 @@ export function classify(sql, options = {}) {
   try {
     roots = d.parse(sql).filter((node) => node && !(node instanceof exp.Semicolon));
   } catch (err) {
+    // AIR-2586: a lone Spark-family `SET k = /tmp/x` or `RESET a.b` is a parse
+    // error (upstream-faithful); read it by Spark's own rules instead. A batch,
+    // or any other shape, stays one `unknown` Effect.
+    if (family === "databricks") {
+      const change = readSparkSetOrReset(sql, singleStatementSpan(sql, d));
+      if (change) return [sparkChangeEffect(change, dialectName, sql.trim())];
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return [unknownEffect(dialectName, sql.trim(), `parse-error: ${msg.split("\n")[0]}`)];
   }
@@ -1219,6 +1258,11 @@ export function apply(state, effect) {
       if (effect.key === "search_path" && family === "postgres") next.searchPath = "default";
       else if (effect.key === "role" && family === "postgres") { next.role = null; next.roleSwitched = false; }
       else if (effect.key === "session_authorization" && family === "postgres") { next.authSwitched = false; next.roleSwitched = false; next.role = null; }
+      // AIR-2586: Spark's bare `RESET` restores every session conf, not a conf
+      // named "all" (namespace untouched: it resets confs, not USE). Other
+      // families never reach key "all" here (Postgres `RESET ALL` classifies
+      // as search_path), so they keep the plain delete below.
+      else if (effect.key === "all" && family === "databricks") { next.variables = {}; next.variablesRaw = {}; }
       else if (effect.key === "all") { delete next.variables[effect.key]; delete next.variablesRaw[effect.key]; }
       else if (effect.key) { delete next.variables[effect.key]; delete next.variablesRaw[effect.key]; }
       rebuildReplayLog(next);

@@ -88,7 +88,9 @@ guarantee than the root export:**
   None of these are importable by package name at all; they exist for this repo's own
   verification machinery.
 - `contrib/restoreMetadata.js` and `contrib/sqlIdentity.js` — internal helpers
-  `contrib/gatewaySqlMetadata.js` imports by relative path. Narrowed out of the `./contrib/*`
+  `contrib/gatewaySqlMetadata.js` imports by relative path. (`contrib/sparkSessionText.js`,
+  added for AIR-2586, has the same status: imported by relative path from
+  `gatewaySqlMetadata.js` and `sessionState.js`, not exported.) Narrowed out of the `./contrib/*`
   export glob in this round (see below) because nothing — not `airbrx-gateway`, not this
   repo's own tests, not any other consumer checked — ever imported them independently; they
   were reachable only as an accident of the glob pattern `gatewaySqlMetadata.js` was added
