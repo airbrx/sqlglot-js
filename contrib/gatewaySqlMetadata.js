@@ -12,6 +12,9 @@
 
 import { restoreTable } from "./restoreMetadata.js";
 import { fallbackSqlIdentity, sameSqlStructure } from "./sqlIdentity.js";
+import {
+  isCompoundValue, isResetMisparse, isSparkFamily, readSparkSetOrReset, setItemValue, singleStatementSpan,
+} from "./sparkSessionText.js";
 import { Dialect, ErrorLevel, exp } from "../index.js";
 
 // UNION/INTERSECT/EXCEPT (set operations): these are read-only compositions
@@ -126,6 +129,12 @@ export function extractSqlMetadata(sql, options = {}) {
         catalogs: table.catalog ? [table.catalog] : [], schemas: table.schema ? [table.schema] : [],
       };
     }
+    // AIR-2586: Spark's SET/RESET grammar is raw text, not an expression, so
+    // `SET k = /tmp/x` and `RESET spark.sql.session.timeZone` are parse errors
+    // here (upstream-faithful). A lone statement of exactly that shape is read
+    // by Spark's own rules instead; anything else keeps the safe default.
+    const change = sparkSessionChange(sql, dialect, null);
+    if (change) return sessionChangeResult(sql, cacheOverride, change);
     return safeDefaultResult(sql, cacheOverride, describeError(err));
   }
 
@@ -148,6 +157,14 @@ export function extractSqlMetadata(sql, options = {}) {
       return result;
     }
 
+    // AIR-2586: bare `RESET` parses as a bare Column and `RESET foo` /
+    // ``RESET `a.b` `` as Alias(Column(RESET), foo) -- upstream-faithful
+    // misparses. Recognized by that exact shape, then read at token level.
+    if (isSparkFamily(dialect) && isResetMisparse(root, exp)) {
+      const change = sparkSessionChange(sql, dialect, "reset");
+      if (change) return sessionChangeResult(sql, cacheOverride, change);
+    }
+
     const statementType = getStatementType(root);
     // Safety is a whole-input property, never a property of just the root.
     // Command bodies are opaque (EXPLAIN ANALYZE can execute a mutation).
@@ -160,7 +177,8 @@ export function extractSqlMetadata(sql, options = {}) {
       n instanceof exp.Command || n instanceof exp.Lock || getIsSessionStateChange(n, getStatementType(n)));
     const isReadOnly = READ_ONLY_TYPES.has(statementType) && !unsafe;
     const isSessionStateChange = getIsSessionStateChange(root, statementType);
-    const sessionStateChange = isSessionStateChange ? extractSessionStateChange(root, statementType) : null;
+    const setValueContext = { sql, dialect, rawText: false };
+    const sessionStateChange = isSessionStateChange ? extractSessionStateChange(root, statementType, setValueContext) : null;
     const tables = extractRootTables(root);
     const isFullyQualified = tables.length > 0 && tables.every((t) => t.catalog && t.schema);
     const parameterInfo = extractParameters(root);
@@ -187,6 +205,10 @@ export function extractSqlMetadata(sql, options = {}) {
 
     // A mutation-containing SELECT must never acquire a normalized read identity.
     if (unsafe && READ_ONLY_TYPES.has(statementType)) standardizedSql = sql;
+    // AIR-2586: a Spark-family SET whose value is raw text keeps the client's
+    // own text; the regenerated form (`America / Los_Angeles`) is a different
+    // value to Spark.
+    if (setValueContext.rawText) standardizedSql = sql;
     return {
       statementCount: 1,
       mutationTypes: mutationTypes(root),
@@ -238,6 +260,36 @@ function extractCacheOverride(sql) {
   if (/__AIRBRX_NOCACHE__/i.test(sql)) return "nocache";
   if (/__AIRBRX_CACHE__/i.test(sql)) return "cache";
   return null;
+}
+
+// AIR-2586: a Spark-family SET/RESET read by Spark's own rules (see
+// contrib/sparkSessionText.js). `RESET` with no key reads as `key: null`
+// (every conf), so a conf literally named `all` never collides with it; a
+// keyed `RESET all` is left on the caller's existing path for that reason.
+// `expectedKind` restricts the statement to that kind (null: SET or RESET).
+function sparkSessionChange(sql, dialect, expectedKind) {
+  if (!isSparkFamily(dialect)) return null;
+  let span;
+  try {
+    span = singleStatementSpan(sql, Dialect.get_or_raise(dialect));
+  } catch {
+    return null;
+  }
+  const change = readSparkSetOrReset(sql, span);
+  if (!change || (expectedKind && change.kind !== expectedKind)) return null;
+  if (change.kind === "reset" && change.key !== null && change.key.toLowerCase() === "all") return null;
+  return change;
+}
+
+function sessionChangeResult(sql, cacheOverride, change) {
+  return {
+    ...emptyResult(sql, cacheOverride),
+    statementType: change.kind === "reset" ? "RESET" : "SET",
+    statementCount: 1,
+    isSessionStateChange: true,
+    sessionStateChange: change,
+    standardizedSql: sql,
+  };
 }
 
 function emptyResult(originalSql, cacheOverride) {
@@ -530,6 +582,32 @@ function extractSetItem(setItem) {
   return { key, value };
 }
 
+// AIR-2586: Spark stores a SET value as the raw text after `=`, trimmed, but
+// the parser reads it as an expression -- `America/Los_Angeles` is a Div,
+// `+08:00`/`-5`/`x-y` are arithmetic, `x y` is an alias, and `valueText` can
+// only return null for those. For the Spark family, a value spanning more than
+// one token (the `'o''brien'` string-literal artifact aside) is therefore
+// taken from the statement's own token span. A one-token value keeps its
+// decoded value (`'UTC'` -> `UTC`, unchanged), except that a one-token value
+// `valueText` cannot decode (`true`, `NULL`) is returned as its text rather
+// than null. Sets `context.rawText` when the value came from raw text.
+function sparkSetValue(item, context) {
+  if (!context || !isSparkFamily(context.dialect)) return undefined;
+  let info;
+  try {
+    info = setItemValue(context.sql, singleStatementSpan(context.sql, Dialect.get_or_raise(context.dialect)), 0);
+  } catch {
+    return undefined;
+  }
+  if (!info) return undefined;
+  if (isCompoundValue(info)) {
+    context.rawText = true;
+    return info.text;
+  }
+  if (info.tokenCount === 1 && item.value === null) return info.text;
+  return undefined;
+}
+
 // `SET key value` (no `=`) and bare `SET key` (read-one) are a verified
 // permanent `Command` fallback in this port, same class of gap as
 // OPTIMIZE/VACUUM above — only `SET key = value` and bare `SET` (list-all)
@@ -575,7 +653,7 @@ function extractUseChange(root) {
   return { kind: "use_schema", schema: primary };
 }
 
-function extractSessionStateChange(root, statementType) {
+function extractSessionStateChange(root, statementType, context = null) {
   if (root instanceof exp.Use) return extractUseChange(root);
 
   if (statementType === "SET" && !(root instanceof exp.Command)) {
@@ -583,10 +661,19 @@ function extractSessionStateChange(root, statementType) {
     const items = root.args.expressions ?? [];
     if (items.length === 0) return { kind: "read" };
     const item = extractSetItem(items[0]);
-    return item ? { kind: "set", key: item.key, value: item.value } : null;
+    if (!item) return null;
+    const value = sparkSetValue(item, context);
+    return { kind: "set", key: item.key, value: value === undefined ? item.value : value };
   }
 
   if (statementType === "SET" && root instanceof exp.Command) {
+    if (context && isSparkFamily(context.dialect)) {
+      const change = sparkSessionChange(context.sql, context.dialect, "set");
+      if (change) {
+        context.rawText = true;
+        return change;
+      }
+    }
     return extractSetFromCommandText(root);
   }
 

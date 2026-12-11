@@ -686,8 +686,10 @@ test("AIR-2373.1: Databricks SET search_path = x is an ordinary variable, not th
 test("AIR-2373.1: a Databricks RESET of a variable literally named search_path deletes the variable, not the Postgres LABEL", () => {
   let state = apply(createState("databricks"), classify("SET search_path = x", { dialect: "databricks" })[0]);
   assert.equal(state.variables.search_path, "x");
-  // Hand-built, since Databricks has no RESET grammar of its own — this
-  // exercises apply()'s `reset` branch directly, the other half of the leak.
+  // Hand-built so this exercises apply()'s `reset` branch directly, the other
+  // half of the leak. (Since AIR-2586 a keyed `RESET search_path` is also
+  // classified for real — see the AIR-2586 tests below — but this test is
+  // about apply(), not classify().)
   const resetEffect = {
     dialect: "databricks", statementText: "", scope: "session", kind: "reset", key: "search_path",
     valueRaw: null, value: null, parts: null,
@@ -1242,4 +1244,153 @@ test("R130: COMMIT/ROLLBACK AND CHAIN is base-parser grammar, not Postgres-speci
   const tsqlChainError = classify("COMMIT AND CHAIN", { dialect: "tsql" })[0];
   assert.equal(tsqlChainError.kind, "unknown");
   assert.equal(tsqlChainError.chain, null);
+});
+
+// ---------------------------------------------------------------------------
+// AIR-2586: Spark-family SET values are raw text; keyed RESET is tracked.
+// Spark's SparkSqlParser.visitSetConfiguration stores the raw text after `=`,
+// trimmed; visitResetConfiguration/resetQuotedConfiguration read one conf key
+// (or none = every conf). Upstream sqlglot parses the value as an expression
+// and `RESET a.b` / `SET k = /tmp/x` as parse errors — faithful, and left as is
+// in src/; this module recovers Spark's meaning. See contrib/sparkSessionText.js.
+// ---------------------------------------------------------------------------
+
+const AIR2586_SET_ROWS = [
+  // [sql, key, value, valueRaw]
+  ["SET spark.sql.session.timeZone = America/Los_Angeles", "spark.sql.session.timeZone", "America/Los_Angeles", "America/Los_Angeles"],
+  // Spark stores the spaced text verbatim; it is a different string.
+  ["SET spark.sql.session.timeZone = America / Los_Angeles", "spark.sql.session.timeZone", "America / Los_Angeles", "America / Los_Angeles"],
+  ["SET spark.sql.session.timeZone = +08:00", "spark.sql.session.timeZone", "+08:00", "+08:00"],
+  ["SET a.b = Etc/GMT+8", "a.b", "Etc/GMT+8", "Etc/GMT+8"],
+  ["SET a.b = x-y", "a.b", "x-y", "x-y"],
+  ["SET a.b = x y", "a.b", "x y", "x y"],
+  ["SET a.b = -5", "a.b", "-5", "-5"],
+  ["SET a.b = true", "a.b", "true", "true"],
+  // Parse errors upstream (`Required keyword: 'this' missing for Div`).
+  ["SET a.b = /tmp/x", "a.b", "/tmp/x", "/tmp/x"],
+  ["SET a.b = /tmp/x;", "a.b", "/tmp/x", "/tmp/x"],
+  ["SET `a.b` = /tmp/x", "a.b", "/tmp/x", "/tmp/x"],
+];
+
+for (const [sql, key, value, valueRaw] of AIR2586_SET_ROWS) {
+  test(`AIR-2586: Databricks ${sql} classifies to its real Spark value`, () => {
+    const e = one(sql, "databricks");
+    assert.equal(e.kind, "set");
+    assert.equal(e.key, key);
+    assert.equal(e.value, value);
+    assert.equal(e.valueRaw, valueRaw);
+    assert.equal(e.replayable, true);
+    assert.equal(e.affectsResults, true);
+  });
+}
+
+test("AIR-2586: Databricks one-token and quoted SET values are unchanged (value decoded, valueRaw as written)", () => {
+  const rows = [
+    ["SET spark.sql.session.timeZone = 'America/Los_Angeles'", "America/Los_Angeles", "'America/Los_Angeles'"],
+    ["SET spark.sql.session.timeZone = UTC", "UTC", "UTC"],
+    ["SET spark.sql.session.timeZone = 'UTC'", "UTC", "'UTC'"],
+    ["SET a.b = 1", "1", "1"],
+    ["SET a.b = 'o''brien'", "o'brien", "'o''brien'"],
+  ];
+  for (const [sql, value, valueRaw] of rows) {
+    const e = one(sql, "databricks");
+    assert.deepEqual([e.kind, e.value, e.valueRaw], ["set", value, valueRaw], sql);
+  }
+});
+
+test("AIR-2586: non-Spark families keep the expression reading of a SET value", () => {
+  // Postgres SET search_path = a/b is out of scope; the Spark raw-text rule
+  // is gated on the Databricks family only.
+  assert.equal(one("SET search_path = a/b", "postgres").value, "a");
+});
+
+test("AIR-2586: Databricks keyed RESET classifies to a reset of exactly that key", () => {
+  const rows = [
+    ["RESET spark.sql.session.timeZone", "spark.sql.session.timeZone"], // parse error upstream
+    ["RESET spark.sql.session.timeZone;", "spark.sql.session.timeZone"],
+    ["RESET foo", "foo"], // Alias(Column(RESET), foo) misparse
+    ["RESET `a.b`", "a.b"], // resetQuotedConfiguration: backquotes stripped
+    ["RESET spark:sql:Key", "spark:sql:Key"], // exact case, `:` is in Spark's key grammar
+  ];
+  for (const [sql, key] of rows) {
+    const e = one(sql, "databricks");
+    assert.deepEqual([e.kind, e.key, e.replayable, e.affectsResults], ["reset", key, false, true], sql);
+  }
+});
+
+test("AIR-2586: a Databricks RESET outside Spark's key grammar, or of a conf named all, is never a reset", () => {
+  assert.equal(one("RESET all", "databricks").kind, "unknown", "indistinguishable from bare RESET's key 'all'");
+  assert.equal(one("RESET all", "databricks").unknownReason, "ambiguous-reset-all");
+  assert.equal(one("RESET ALL", "databricks").kind, "unknown");
+  assert.equal(one("RESET a b", "databricks").kind, "unknown", "a space is outside configKeyDef");
+  assert.equal(one("SET a = ", "databricks").kind, "unknown", "an empty value stays on the conservative path");
+});
+
+test("AIR-2586: a batch holding an upstream parse error stays one unknown Effect (batch behavior unchanged)", () => {
+  const effects = classify("SET a.b = /tmp/x; SELECT 1", { dialect: "databricks" });
+  assert.equal(effects.length, 1);
+  assert.equal(effects[0].kind, "unknown");
+  assert.match(effects[0].unknownReason, /^parse-error/);
+});
+
+test("AIR-2586: RESET misparses inside a parseable batch are classified per statement", () => {
+  const effects = classify("SET a.b = 1; RESET foo; RESET `a.b`; RESET", { dialect: "databricks" });
+  assert.deepEqual(effects.map((e) => [e.kind, e.key]), [["set", "a.b"], ["reset", "foo"], ["reset", "a.b"], ["reset", "all"]]);
+});
+
+function applyEach(dialect, ...statements) {
+  let state = createState(dialect);
+  for (const sql of statements) {
+    for (const effect of classify(sql, { dialect })) state = apply(state, effect);
+  }
+  return state;
+}
+
+test("AIR-2586: SET tz = America/Los_Angeles then RESET tz — the variable and its replay entry are gone", () => {
+  let state = applyEach("databricks", "SET spark.sql.session.timeZone = America/Los_Angeles", "SET a.b = 1");
+  assert.equal(state.variables["spark.sql.session.timeZone"], "America/Los_Angeles");
+  assert.deepEqual(render(state), ["SET spark.sql.session.timeZone = America/Los_Angeles", "SET a.b = 1"]);
+  for (const e of classify("RESET spark.sql.session.timeZone", { dialect: "databricks" })) state = apply(state, e);
+  assert.equal("spark.sql.session.timeZone" in state.variables, false);
+  assert.equal("spark.sql.session.timeZone" in state.variablesRaw, false);
+  assert.deepEqual(state.replayLog.map((e) => e.key), ["a.b"], "only the untouched conf replays");
+  assert.deepEqual(render(state), ["SET a.b = 1"]);
+});
+
+test("AIR-2586: bare Databricks RESET clears every session conf, namespace untouched", () => {
+  const state = applyEach("databricks", "USE main.sales", "SET a.b = 1", "SET c = 2", "RESET");
+  assert.deepEqual(state.variables, {});
+  assert.deepEqual(state.variablesRaw, {});
+  assert.equal(state.catalog, "main");
+  assert.equal(state.schema, "sales");
+  assert.deepEqual(state.replayLog, [{ kind: "use_namespace", catalog: "main", schema: "sales" }]);
+});
+
+test("AIR-2586: non-Databricks reset of key 'all' keeps its plain delete (no family other than Databricks clears everything)", () => {
+  let state = createState("snowflake");
+  state = apply(state, { ...classify("ALTER SESSION SET QUERY_TAG = 'x'", { dialect: "snowflake" })[0] });
+  state = apply(state, { dialect: "snowflake", statementText: "", scope: "session", kind: "reset", key: "all", valueRaw: null, value: null, parts: null, items: null, affectsResolution: false, affectsResults: true, replayable: false, unknownReason: null, chain: null });
+  assert.equal(state.variables.QUERY_TAG, "x");
+});
+
+test("AIR-2586: a raw-text SET renders back verbatim — never '' and never quoted", () => {
+  for (const [sql, rendered] of [
+    ["SET spark.sql.session.timeZone = America/Los_Angeles", "SET spark.sql.session.timeZone = America/Los_Angeles"],
+    ["SET spark.sql.session.timeZone = +08:00", "SET spark.sql.session.timeZone = +08:00"],
+    ["SET a.b = /tmp/x", "SET a.b = /tmp/x"],
+  ]) {
+    assert.deepEqual(render(applyEach("databricks", sql)), [rendered], sql);
+  }
+});
+
+test("Spark Command fallback preserves a comma-separated path value for replay", () => {
+  const sql = "SET k=a/b,c/d";
+  assert.equal(one(sql, "databricks").value, "a/b,c/d");
+  assert.deepEqual(render(applyEach("databricks", sql)), ["SET k = a/b,c/d"]);
+});
+
+test("quoted SET/RESET lookalikes cannot change Spark session state", () => {
+  for (const sql of ["'RESET' a.b", "`RESET` a.b", "'SET' a.b = /tmp/x"]) {
+    assert.equal(one(sql, "databricks").kind, "unknown", sql);
+  }
 });
